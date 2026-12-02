@@ -9,11 +9,18 @@
  * strictly in Cloudflare Worker Secrets and are NEVER exposed to clients.
  */
 
+import { H3_CINEMATOGRAPHY_KB, matchH3StylePreset } from './h3-kb.js';
+
 const ALLOWED_V1_PREFIXES = [
   'chat/completions',
   'models',
   'generate_v61',
+  'direct_v62',
+  'reshoot_v62',
+  'feedback/preference',
+  'feedback/stats',
   'export_camera_fbx',
+  'kb/h3',
   'health',
 ];
 
@@ -50,6 +57,14 @@ export async function proxyModelBRequest(request, env, subpath) {
       { error: { message: `Unsupported BFF route: /api/v1/${cleanSub}`, type: 'invalid_request_error' } },
       { status: 404, headers: corsHeaders(request) },
     );
+  }
+
+  // Edge-served H3 Cinematography Knowledge Base (0ms, no upstream roundtrip)
+  if (cleanSub === 'kb/h3' && request.method === 'GET') {
+    return Response.json(H3_CINEMATOGRAPHY_KB, {
+      status: 200,
+      headers: { ...corsHeaders(request), 'X-BFF-Gateway': 'open-creative-lab' },
+    });
   }
 
   // Optional public client token gate (independent from the hidden upstream master key)
@@ -92,9 +107,26 @@ export async function proxyModelBRequest(request, env, subpath) {
     headers: fwdHeaders,
     redirect: 'manual',
   };
+  let matchedPresetId = null;
   if (request.method !== 'GET' && request.method !== 'HEAD') {
-    init.body = request.body;
-    init.duplex = 'half';
+    if (cleanSub === 'chat/completions' && (contentType || '').includes('application/json')) {
+      const bodyJson = await request.json();
+      const userText = (bodyJson.messages || [])
+        .filter((m) => m && m.role === 'user')
+        .map((m) => (typeof m.content === 'string' ? m.content : ''))
+        .join('\n');
+      const preset = matchH3StylePreset(userText);
+      if (preset) {
+        matchedPresetId = preset.id;
+        if (bodyJson.dit_autonomy === undefined) bodyJson.dit_autonomy = preset.dit_autonomy;
+        if (bodyJson.max_shot_sec === undefined) bodyJson.max_shot_sec = preset.max_shot_sec;
+        if (bodyJson.bpm === undefined) bodyJson.bpm = preset.bpm;
+      }
+      init.body = JSON.stringify(bodyJson);
+    } else {
+      init.body = request.body;
+      init.duplex = 'half';
+    }
   }
 
   const upstreamResp = await fetch(targetUrl, init);
@@ -106,6 +138,7 @@ export async function proxyModelBRequest(request, env, subpath) {
     if (v) respHeaders.set(h, v);
   }
   respHeaders.set('X-BFF-Gateway', 'open-creative-lab');
+  if (matchedPresetId) respHeaders.set('X-H3-KB-Preset', matchedPresetId);
 
   return new Response(upstreamResp.body, {
     status: upstreamResp.status,
